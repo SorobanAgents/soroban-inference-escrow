@@ -27,6 +27,10 @@ cargo build --target wasm32v1-none --release
 
 6/6 Soroban Rust cryptographic verification, tamper-rejection, and refund tests passing (`soroban-sdk v27.0.2`).
 
+## Community & Support
+
+- **Discord (`Sparky SorobanAgents`):** [https://discord.gg/NJKWyQ97AV](https://discord.gg/NJKWyQ97AV) (`#inference-escrow`, `#wave-issues`, `#dev-help`)
+
 ## License
 
 MIT — SparkyPunk (`SorobanAgents`)
