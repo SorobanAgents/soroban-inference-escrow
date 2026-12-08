@@ -215,3 +215,51 @@ fn test_refund_before_deadline_fails() {
 
     contract.refund_inference(&task_id);
 }
+
+#[test]
+fn test_get_escrow_status_and_batch_helper_cover_all_states() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let cipher_digest = BytesN::from_array(&env, &CIPHER_BYTES);
+    let sig = BytesN::from_array(&env, &SIG_BYTES);
+
+    let t_locked = symbol_short!("st_lock");
+    let t_settled = symbol_short!("st_setl");
+    let t_refunded = symbol_short!("st_ref");
+    let t_missing = symbol_short!("st_none");
+
+    contract.lock_inference(&requester, &t_locked, &provider, &pk, &token_addr, &20_000_000, &prompt_hash, &5_000);
+    contract.lock_inference(&requester, &t_settled, &provider, &pk, &token_addr, &20_000_000, &prompt_hash, &5_000);
+    contract.lock_inference(&requester, &t_refunded, &provider, &pk, &token_addr, &20_000_000, &prompt_hash, &1_000);
+
+    contract.settle_inference(&t_settled, &cipher_digest, &sig);
+    env.ledger().set_timestamp(1_001);
+    contract.refund_inference(&t_refunded);
+
+    // Single status checks
+    assert_eq!(contract.get_escrow_status(&t_locked), Some(EscrowStatus::Locked));
+    assert_eq!(contract.get_escrow_status(&t_settled), Some(EscrowStatus::Settled));
+    assert_eq!(contract.get_escrow_status(&t_refunded), Some(EscrowStatus::Refunded));
+    assert_eq!(contract.get_escrow_status(&t_missing), None);
+
+    // Batch status check preserves order
+    let mut ids = Vec::new(&env);
+    ids.push_back(t_locked);
+    ids.push_back(t_settled);
+    ids.push_back(t_refunded);
+    ids.push_back(t_missing);
+
+    let batch = contract.get_escrows_status(&ids);
+    assert_eq!(batch.len(), 4);
+    assert_eq!(batch.get(0).unwrap(), Some(EscrowStatus::Locked));
+    assert_eq!(batch.get(1).unwrap(), Some(EscrowStatus::Settled));
+    assert_eq!(batch.get(2).unwrap(), Some(EscrowStatus::Refunded));
+    assert_eq!(batch.get(3).unwrap(), None);
+
+    // Empty batch returns empty Vec
+    let empty: Vec<Symbol> = Vec::new(&env);
+    assert_eq!(contract.get_escrows_status(&empty).len(), 0);
+}
