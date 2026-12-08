@@ -21,6 +21,8 @@ pub enum Error {
     EscrowNotExpired = 5,
     InvalidAmount = 6,
     InvalidDeadline = 7,
+    InvalidMilestoneSeq = 8,
+    PayoutExceedsRemaining = 9,
 }
 
 #[contracttype]
@@ -39,6 +41,8 @@ pub struct InferenceEscrow {
     pub provider_ed25519_pk: BytesN<32>,
     pub token: Address,
     pub amount_stroops: i128,
+    pub settled_stroops: i128,
+    pub milestone_seq: u32,
     pub prompt_hash: BytesN<32>,
     pub delivered_digest: Option<BytesN<32>>,
     pub deadline: u64,
@@ -89,6 +93,8 @@ impl InferenceEscrowContract {
             provider_ed25519_pk,
             token: token.clone(),
             amount_stroops: amount,
+            settled_stroops: 0,
+            milestone_seq: 0,
             prompt_hash,
             delivered_digest: None,
             deadline,
@@ -101,6 +107,94 @@ impl InferenceEscrowContract {
 
         env.events()
             .publish((INF_EVENT, symbol_short!("lock")), (task_id, client, provider, amount));
+        Ok(())
+    }
+
+    /// Settle a streaming chunked milestone against a cumulative provider Ed25519 signature:
+    /// `prompt_hash (32B) || milestone_seq_be (4B) || cumulative_settled_be (16B) || ciphertext_digest (32B)`.
+    /// When `is_final` is true (or `cumulative_settled == amount_stroops`), marks the escrow settled
+    /// and automatically refunds any remaining unspent balance to `client`.
+    pub fn settle_milestone(
+        env: Env,
+        task_id: Symbol,
+        milestone_seq: u32,
+        payout_stroops: i128,
+        ciphertext_digest: BytesN<32>,
+        signature: BytesN<64>,
+        is_final: bool,
+    ) -> Result<(), Error> {
+        let key = DataKey::Escrow(task_id.clone());
+        let mut escrow: InferenceEscrow = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::EscrowNotFound)?;
+
+        escrow.provider.require_auth();
+
+        if escrow.status != EscrowStatus::Locked {
+            return Err(Error::EscrowAlreadySettled);
+        }
+        if env.ledger().timestamp() > escrow.deadline {
+            return Err(Error::EscrowExpired);
+        }
+
+        let expected_seq = escrow
+            .milestone_seq
+            .checked_add(1)
+            .ok_or(Error::InvalidMilestoneSeq)?;
+        if milestone_seq != expected_seq {
+            return Err(Error::InvalidMilestoneSeq);
+        }
+        if payout_stroops <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        let remaining_before = escrow.amount_stroops - escrow.settled_stroops;
+        if payout_stroops > remaining_before {
+            return Err(Error::PayoutExceedsRemaining);
+        }
+
+        let cumulative_settled = escrow
+            .settled_stroops
+            .checked_add(payout_stroops)
+            .ok_or(Error::PayoutExceedsRemaining)?;
+
+        // Canonical 84-byte cumulative attestation payload:
+        // prompt_hash (32B) || milestone_seq (4B BE) || cumulative_settled (16B BE) || ciphertext_digest (32B)
+        let mut msg = Bytes::new(&env);
+        msg.append(&Bytes::from_array(&env, &escrow.prompt_hash.to_array()));
+        msg.append(&Bytes::from_array(&env, &milestone_seq.to_be_bytes()));
+        msg.append(&Bytes::from_array(&env, &cumulative_settled.to_be_bytes()));
+        msg.append(&Bytes::from_array(&env, &ciphertext_digest.to_array()));
+
+        env.crypto()
+            .ed25519_verify(&escrow.provider_ed25519_pk, &msg, &signature);
+
+        let unspent_after = escrow.amount_stroops - cumulative_settled;
+        let finalized = is_final || unspent_after == 0;
+
+        // Checks-Effects-Interactions: persist state before transfers.
+        escrow.milestone_seq = milestone_seq;
+        escrow.settled_stroops = cumulative_settled;
+        escrow.delivered_digest = Some(ciphertext_digest.clone());
+        if finalized {
+            escrow.status = EscrowStatus::Settled;
+        }
+        env.storage().persistent().set(&key, &escrow);
+
+        let vault = env.current_contract_address();
+        let token_client = token::Client::new(&env, &escrow.token);
+        token_client.transfer(&vault, &escrow.provider, &payout_stroops);
+
+        if finalized && unspent_after > 0 {
+            token_client.transfer(&vault, &escrow.client, &unspent_after);
+        }
+
+        env.events().publish(
+            (INF_EVENT, symbol_short!("mstone")),
+            (task_id, milestone_seq, payout_stroops, cumulative_settled, finalized),
+        );
         Ok(())
     }
 
@@ -137,17 +231,22 @@ impl InferenceEscrowContract {
         env.crypto()
             .ed25519_verify(&escrow.provider_ed25519_pk, &msg, &signature);
 
+        let remaining = escrow.amount_stroops - escrow.settled_stroops;
+
         // Checks-Effects-Interactions: persist settlement prior to token transfer.
         escrow.status = EscrowStatus::Settled;
+        escrow.settled_stroops = escrow.amount_stroops;
         escrow.delivered_digest = Some(ciphertext_digest.clone());
         env.storage().persistent().set(&key, &escrow);
 
         let vault = env.current_contract_address();
-        token::Client::new(&env, &escrow.token).transfer(
-            &vault,
-            &escrow.provider,
-            &escrow.amount_stroops,
-        );
+        if remaining > 0 {
+            token::Client::new(&env, &escrow.token).transfer(
+                &vault,
+                &escrow.provider,
+                &remaining,
+            );
+        }
 
         env.events().publish(
             (INF_EVENT, symbol_short!("settle")),
@@ -156,7 +255,7 @@ impl InferenceEscrowContract {
         Ok(())
     }
 
-    /// Refund 100% of locked tokens to client if deadline expires without valid Ed25519 attestation.
+    /// Refund remaining unsettled tokens to client if deadline expires without final attestation.
     pub fn refund_inference(env: Env, task_id: Symbol) -> Result<(), Error> {
         let key = DataKey::Escrow(task_id.clone());
         let mut escrow: InferenceEscrow = env
@@ -174,19 +273,22 @@ impl InferenceEscrowContract {
 
         escrow.client.require_auth();
 
+        let remaining = escrow.amount_stroops - escrow.settled_stroops;
         escrow.status = EscrowStatus::Refunded;
         env.storage().persistent().set(&key, &escrow);
 
         let vault = env.current_contract_address();
-        token::Client::new(&env, &escrow.token).transfer(
-            &vault,
-            &escrow.client,
-            &escrow.amount_stroops,
-        );
+        if remaining > 0 {
+            token::Client::new(&env, &escrow.token).transfer(
+                &vault,
+                &escrow.client,
+                &remaining,
+            );
+        }
 
         env.events().publish(
             (INF_EVENT, symbol_short!("refund")),
-            (task_id, escrow.client, escrow.amount_stroops),
+            (task_id, escrow.client, remaining),
         );
         Ok(())
     }
