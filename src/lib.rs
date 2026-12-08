@@ -1,7 +1,7 @@
 #![no_std]
 use soroban_sdk::{
     contract, contracterror, contractimpl, contractmeta, contracttype, symbol_short, token,
-    Address, Bytes, BytesN, Env, Symbol,
+    Address, Bytes, BytesN, Env, Symbol, Vec,
 };
 
 contractmeta!(
@@ -194,6 +194,29 @@ impl InferenceEscrowContract {
     /// Fetch current escrow details.
     pub fn get_inference(env: Env, task_id: Symbol) -> Option<InferenceEscrow> {
         env.storage().persistent().get(&DataKey::Escrow(task_id))
+    }
+
+    /// Lightweight read-only status view for a single task_id without returning full escrow payload.
+    pub fn get_escrow_status(env: Env, task_id: Symbol) -> Option<EscrowStatus> {
+        env.storage()
+            .persistent()
+            .get::<DataKey, InferenceEscrow>(&DataKey::Escrow(task_id))
+            .map(|e| e.status)
+    }
+
+    /// Batch read-only status helper for off-chain indexers and RPC polling.
+    /// Returns statuses in the exact order of `task_ids` (`None` for missing tasks).
+    pub fn get_escrows_status(env: Env, task_ids: Vec<Symbol>) -> Vec<Option<EscrowStatus>> {
+        let mut statuses = Vec::new(&env);
+        for task_id in task_ids.iter() {
+            let status = env
+                .storage()
+                .persistent()
+                .get::<DataKey, InferenceEscrow>(&DataKey::Escrow(task_id))
+                .map(|e| e.status);
+            statuses.push_back(status);
+        }
+        statuses
     }
 }
 
