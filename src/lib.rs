@@ -1,6 +1,6 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contractmeta, contracttype, symbol_short, token,
+    contract, contracterror, contractevent, contractimpl, contractmeta, contracttype, token,
     Address, Bytes, BytesN, Env, Symbol,
 };
 
@@ -50,7 +50,30 @@ pub enum DataKey {
     Escrow(Symbol),
 }
 
-const INF_EVENT: Symbol = symbol_short!("inf_esc");
+#[contractevent(topics = ["inf_esc", "lock"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InferenceLocked {
+    pub task_id: Symbol,
+    pub client: Address,
+    pub provider: Address,
+    pub amount: i128,
+}
+
+#[contractevent(topics = ["inf_esc", "settle"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InferenceSettled {
+    pub task_id: Symbol,
+    pub provider: Address,
+    pub ciphertext_digest: BytesN<32>,
+}
+
+#[contractevent(topics = ["inf_esc", "refund"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InferenceRefunded {
+    pub task_id: Symbol,
+    pub client: Address,
+    pub amount: i128,
+}
 
 #[contract]
 pub struct InferenceEscrowContract;
@@ -99,8 +122,13 @@ impl InferenceEscrowContract {
         let vault = env.current_contract_address();
         token::Client::new(&env, &token).transfer(&client, &vault, &amount);
 
-        env.events()
-            .publish((INF_EVENT, symbol_short!("lock")), (task_id, client, provider, amount));
+        InferenceLocked {
+            task_id,
+            client,
+            provider,
+            amount,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -149,10 +177,12 @@ impl InferenceEscrowContract {
             &escrow.amount_stroops,
         );
 
-        env.events().publish(
-            (INF_EVENT, symbol_short!("settle")),
-            (task_id, escrow.provider, ciphertext_digest),
-        );
+        InferenceSettled {
+            task_id,
+            provider: escrow.provider,
+            ciphertext_digest,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -184,10 +214,12 @@ impl InferenceEscrowContract {
             &escrow.amount_stroops,
         );
 
-        env.events().publish(
-            (INF_EVENT, symbol_short!("refund")),
-            (task_id, escrow.client, escrow.amount_stroops),
-        );
+        InferenceRefunded {
+            task_id,
+            client: escrow.client,
+            amount: escrow.amount_stroops,
+        }
+        .publish(&env);
         Ok(())
     }
 

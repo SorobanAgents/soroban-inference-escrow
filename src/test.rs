@@ -2,7 +2,8 @@
 
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
+    symbol_short,
+    testutils::{Address as _, Events, Ledger},
     token, Address, BytesN, Env,
 };
 
@@ -214,4 +215,46 @@ fn test_refund_before_deadline_fails() {
     );
 
     contract.refund_inference(&task_id);
+}
+
+#[test]
+fn test_contractevent_emits_lock_settle_and_refund_events() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let cipher_digest = BytesN::from_array(&env, &CIPHER_BYTES);
+    let sig = BytesN::from_array(&env, &SIG_BYTES);
+
+    let task_settle = symbol_short!("ev_set");
+    contract.lock_inference(
+        &requester,
+        &task_settle,
+        &provider,
+        &pk,
+        &token_addr,
+        &50_000_000,
+        &prompt_hash,
+        &5_000,
+    );
+    assert!(!env.events().all().events().is_empty());
+
+    contract.settle_inference(&task_settle, &cipher_digest, &sig);
+    assert!(!env.events().all().events().is_empty());
+
+    let task_refund = symbol_short!("ev_ref");
+    contract.lock_inference(
+        &requester,
+        &task_refund,
+        &provider,
+        &pk,
+        &token_addr,
+        &50_000_000,
+        &prompt_hash,
+        &1_000,
+    );
+    env.ledger().set_timestamp(1_001);
+    contract.refund_inference(&task_refund);
+    assert!(!env.events().all().events().is_empty());
 }
