@@ -215,3 +215,145 @@ fn test_refund_before_deadline_fails() {
 
     contract.refund_inference(&task_id);
 }
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_refund_fails_one_second_before_deadline() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let task_id = symbol_short!("inf_b01");
+
+    contract.lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &50_000_000,
+        &prompt_hash,
+        &1_000,
+    );
+
+    env.ledger().set_timestamp(999);
+    contract.refund_inference(&task_id);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_refund_fails_at_exact_deadline() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let task_id = symbol_short!("inf_b02");
+
+    contract.lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &50_000_000,
+        &prompt_hash,
+        &1_000,
+    );
+
+    env.ledger().set_timestamp(1_000);
+    contract.refund_inference(&task_id);
+}
+
+#[test]
+fn test_settle_succeeds_at_exact_deadline_and_refund_succeeds_after() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+    let token_client = token::Client::new(&env, &token_addr);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let cipher_digest = BytesN::from_array(&env, &CIPHER_BYTES);
+    let sig = BytesN::from_array(&env, &SIG_BYTES);
+
+    let settle_id = symbol_short!("inf_b03");
+    let refund_id = symbol_short!("inf_b04");
+
+    contract.lock_inference(
+        &requester,
+        &settle_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &40_000_000,
+        &prompt_hash,
+        &2_000,
+    );
+    contract.lock_inference(
+        &requester,
+        &refund_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &60_000_000,
+        &prompt_hash,
+        &2_000,
+    );
+
+    // At exact deadline, settle still succeeds while refund is rejected
+    env.ledger().set_timestamp(2_000);
+    assert_eq!(
+        contract.try_refund_inference(&refund_id),
+        Err(Ok(Error::EscrowNotExpired))
+    );
+    contract.settle_inference(&settle_id, &cipher_digest, &sig);
+    assert_eq!(token_client.balance(&provider), 40_000_000);
+
+    // One second after deadline, refund succeeds and expired settle fails
+    env.ledger().set_timestamp(2_001);
+    assert_eq!(
+        contract.try_settle_inference(&refund_id, &cipher_digest, &sig),
+        Err(Ok(Error::EscrowExpired))
+    );
+    contract.refund_inference(&refund_id);
+    assert_eq!(token_client.balance(&requester), 460_000_000);
+    assert_eq!(
+        contract.get_inference(&refund_id).unwrap().status,
+        EscrowStatus::Refunded
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #1)")]
+fn test_duplicate_task_id_lock_rejected() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let task_id = symbol_short!("inf_dup");
+
+    contract.lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &25_000_000,
+        &prompt_hash,
+        &5_000,
+    );
+
+    // Second lock with the same task_id must fail with EscrowAlreadyExists (#1)
+    contract.lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &25_000_000,
+        &prompt_hash,
+        &6_000,
+    );
+}
