@@ -215,3 +215,43 @@ fn test_refund_before_deadline_fails() {
 
     contract.refund_inference(&task_id);
 }
+
+#[test]
+fn test_escrow_persistent_ttl_survives_ledger_advance_before_settle() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+    let token_client = token::Client::new(&env, &token_addr);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let cipher_digest = BytesN::from_array(&env, &CIPHER_BYTES);
+    let sig = BytesN::from_array(&env, &SIG_BYTES);
+    let task_id = symbol_short!("inf_ttl1");
+
+    contract.lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &80_000_000,
+        &prompt_hash,
+        &100_000,
+    );
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 25_000;
+        l.timestamp = 90_000;
+    });
+
+    contract.settle_inference(&task_id, &cipher_digest, &sig);
+    assert_eq!(token_client.balance(&provider), 80_000_000);
+    assert_eq!(contract.get_inference(&task_id).unwrap().status, EscrowStatus::Settled);
+}
+
+#[test]
+fn test_compute_bounded_escrow_ttl_clamps_extremes() {
+    assert_eq!(compute_bounded_escrow_ttl(100, 105), MIN_ESCROW_TTL_LEDGERS + 1);
+    assert_eq!(compute_bounded_escrow_ttl(1_000, 1_000), MIN_ESCROW_TTL_LEDGERS);
+    assert_eq!(compute_bounded_escrow_ttl(0, u64::MAX), MAX_ESCROW_TTL_LEDGERS);
+}

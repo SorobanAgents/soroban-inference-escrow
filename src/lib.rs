@@ -52,6 +52,35 @@ pub enum DataKey {
 
 const INF_EVENT: Symbol = symbol_short!("inf_esc");
 
+/// Approximate Stellar ledger close time in seconds (~5s per ledger).
+pub const SECONDS_PER_LEDGER: u64 = 5;
+/// Safety buffer (~24 hours) added beyond task deadline so settlement/refund never hits archival.
+pub const ESCROW_TTL_BUFFER_LEDGERS: u32 = 17_280;
+/// Minimum persistent TTL floor (~24 hours).
+pub const MIN_ESCROW_TTL_LEDGERS: u32 = 17_280;
+/// Maximum persistent TTL cap (~30 days, safely within Soroban max entry TTL).
+pub const MAX_ESCROW_TTL_LEDGERS: u32 = 518_400;
+/// Renewal threshold (~24 hours).
+pub const ESCROW_TTL_THRESHOLD_LEDGERS: u32 = 17_280;
+
+pub(crate) fn compute_bounded_escrow_ttl(now_ts: u64, deadline: u64) -> u32 {
+    let remaining_secs = deadline.saturating_sub(now_ts);
+    let deadline_ledgers = remaining_secs
+        .div_ceil(SECONDS_PER_LEDGER)
+        .min(MAX_ESCROW_TTL_LEDGERS as u64) as u32;
+    deadline_ledgers
+        .saturating_add(ESCROW_TTL_BUFFER_LEDGERS)
+        .clamp(MIN_ESCROW_TTL_LEDGERS, MAX_ESCROW_TTL_LEDGERS)
+}
+
+fn extend_escrow_ttl(env: &Env, key: &DataKey, deadline: u64) {
+    let extend_to = compute_bounded_escrow_ttl(env.ledger().timestamp(), deadline);
+    let threshold = extend_to.min(ESCROW_TTL_THRESHOLD_LEDGERS);
+    env.storage()
+        .persistent()
+        .extend_ttl(key, threshold, extend_to);
+}
+
 #[contract]
 pub struct InferenceEscrowContract;
 
@@ -95,6 +124,7 @@ impl InferenceEscrowContract {
             status: EscrowStatus::Locked,
         };
         env.storage().persistent().set(&key, &escrow);
+        extend_escrow_ttl(&env, &key, deadline);
 
         let vault = env.current_contract_address();
         token::Client::new(&env, &token).transfer(&client, &vault, &amount);
