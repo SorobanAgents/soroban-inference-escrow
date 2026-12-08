@@ -215,3 +215,115 @@ fn test_refund_before_deadline_fails() {
 
     contract.refund_inference(&task_id);
 }
+
+#[test]
+fn test_refund_boundary_before_at_and_after_deadline() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+    let token_client = token::Client::new(&env, &token_addr);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let task_id = symbol_short!("bnd_001");
+
+    contract.lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &60_000_000,
+        &prompt_hash,
+        &2_000,
+    );
+
+    // 1 second before deadline -> EscrowNotExpired (#5)
+    env.ledger().set_timestamp(1_999);
+    assert!(contract.try_refund_inference(&task_id).is_err());
+
+    // Exact deadline timestamp -> still not expired (condition is timestamp <= deadline)
+    env.ledger().set_timestamp(2_000);
+    assert!(contract.try_refund_inference(&task_id).is_err());
+
+    // 1 second past deadline -> refund succeeds and returns 100% to client
+    env.ledger().set_timestamp(2_001);
+    contract.refund_inference(&task_id);
+    assert_eq!(token_client.balance(&requester), 500_000_000);
+    assert_eq!(token_client.balance(&contract.address), 0);
+    assert_eq!(contract.get_inference(&task_id).unwrap().status, EscrowStatus::Refunded);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #1)")]
+fn test_duplicate_task_id_lock_rejected() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let task_id = symbol_short!("dup_001");
+
+    contract.lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &25_000_000,
+        &prompt_hash,
+        &5_000,
+    );
+    // Second lock with identical task_id must fail with Error::EscrowAlreadyExists (#1)
+    contract.lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &25_000_000,
+        &prompt_hash,
+        &5_000,
+    );
+}
+
+#[test]
+fn test_settle_at_exact_deadline_succeeds_and_after_deadline_fails() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let cipher_digest = BytesN::from_array(&env, &CIPHER_BYTES);
+    let sig = BytesN::from_array(&env, &SIG_BYTES);
+
+    let t_exact = symbol_short!("dl_exact");
+    contract.lock_inference(&requester, &t_exact, &provider, &pk, &token_addr, &30_000_000, &prompt_hash, &3_000);
+    env.ledger().set_timestamp(3_000);
+    contract.settle_inference(&t_exact, &cipher_digest, &sig);
+    assert_eq!(contract.get_inference(&t_exact).unwrap().status, EscrowStatus::Settled);
+
+    let t_late = symbol_short!("dl_late");
+    contract.lock_inference(&requester, &t_late, &provider, &pk, &token_addr, &30_000_000, &prompt_hash, &4_000);
+    env.ledger().set_timestamp(4_001);
+    assert!(contract.try_settle_inference(&t_late, &cipher_digest, &sig).is_err());
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_refund_after_settlement_blocked() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let cipher_digest = BytesN::from_array(&env, &CIPHER_BYTES);
+    let sig = BytesN::from_array(&env, &SIG_BYTES);
+    let task_id = symbol_short!("set_ref");
+
+    contract.lock_inference(&requester, &task_id, &provider, &pk, &token_addr, &40_000_000, &prompt_hash, &2_000);
+    contract.settle_inference(&task_id, &cipher_digest, &sig);
+
+    env.ledger().set_timestamp(2_500);
+    // Must fail with Error::EscrowAlreadySettled (#3)
+    contract.refund_inference(&task_id);
+}
