@@ -215,3 +215,139 @@ fn test_refund_before_deadline_fails() {
 
     contract.refund_inference(&task_id);
 }
+
+#[test]
+fn test_lock_inference_rejects_zero_and_negative_amount() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+
+    let zero_res = contract.try_lock_inference(
+        &requester,
+        &symbol_short!("zero_amt"),
+        &provider,
+        &pk,
+        &token_addr,
+        &0,
+        &prompt_hash,
+        &5_000,
+    );
+    assert_eq!(zero_res, Err(Ok(Error::InvalidAmount)));
+
+    let neg_res = contract.try_lock_inference(
+        &requester,
+        &symbol_short!("neg_amt"),
+        &provider,
+        &pk,
+        &token_addr,
+        &-50_000_000,
+        &prompt_hash,
+        &5_000,
+    );
+    assert_eq!(neg_res, Err(Ok(Error::InvalidAmount)));
+}
+
+#[test]
+fn test_lock_inference_rejects_past_and_present_deadline() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+    env.ledger().set_timestamp(2_000);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+
+    // deadline == now must fail with Error::InvalidDeadline (#7)
+    let equal_res = contract.try_lock_inference(
+        &requester,
+        &symbol_short!("dl_now"),
+        &provider,
+        &pk,
+        &token_addr,
+        &10_000_000,
+        &prompt_hash,
+        &2_000,
+    );
+    assert_eq!(equal_res, Err(Ok(Error::InvalidDeadline)));
+
+    // deadline < now must fail with Error::InvalidDeadline (#7)
+    let past_res = contract.try_lock_inference(
+        &requester,
+        &symbol_short!("dl_past"),
+        &provider,
+        &pk,
+        &token_addr,
+        &10_000_000,
+        &prompt_hash,
+        &1_500,
+    );
+    assert_eq!(past_res, Err(Ok(Error::InvalidDeadline)));
+}
+
+#[test]
+fn test_lock_inference_rejects_duplicate_task_id() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let task_id = symbol_short!("dup_task");
+
+    contract.lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &25_000_000,
+        &prompt_hash,
+        &5_000,
+    );
+
+    let dup_res = contract.try_lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &25_000_000,
+        &prompt_hash,
+        &5_000,
+    );
+    assert_eq!(dup_res, Err(Ok(Error::EscrowAlreadyExists)));
+}
+
+#[test]
+fn test_duplicate_refund_rejected_after_refunded() {
+    let env = Env::default();
+    let (contract, token_addr, requester, provider) = setup_escrow(&env);
+    let token_client = token::Client::new(&env, &token_addr);
+
+    let pk = BytesN::from_array(&env, &PK_BYTES);
+    let prompt_hash = BytesN::from_array(&env, &PROMPT_BYTES);
+    let task_id = symbol_short!("dup_ref");
+
+    contract.lock_inference(
+        &requester,
+        &task_id,
+        &provider,
+        &pk,
+        &token_addr,
+        &40_000_000,
+        &prompt_hash,
+        &1_000,
+    );
+
+    env.ledger().set_timestamp(1_001);
+    contract.refund_inference(&task_id);
+    assert_eq!(
+        contract.get_inference(&task_id).unwrap().status,
+        EscrowStatus::Refunded
+    );
+    assert_eq!(token_client.balance(&requester), 500_000_000);
+
+    let second_refund = contract.try_refund_inference(&task_id);
+    assert_eq!(second_refund, Err(Ok(Error::EscrowAlreadySettled)));
+    assert_eq!(token_client.balance(&requester), 500_000_000);
+}
